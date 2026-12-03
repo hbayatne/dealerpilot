@@ -110,6 +110,27 @@ class Parsing(unittest.TestCase):
         self.assertIsNone(dc.parse(csv)[0]["date_in_stock"])
         self.assertIsNone(dc._date("2026-13-01"))
 
+    def test_iso_timestamps_and_two_digit_years_are_stock_dates(self):
+        """A timestamp is a date. Dropping it aged nothing."""
+        cases = (
+            ("2026-01-15T00:00:00", "2026-01-15"),
+            ("2026-01-15T00:00:00Z", "2026-01-15"),
+            ("2026-01-15T00:00:00-05:00", "2026-01-15"),
+            ("2026-01-15T00:00:00.000", "2026-01-15"),
+            ("2026-01-15 00:00:00", "2026-01-15"),
+            ("01/15/26", "2026-01-15"),
+            ("01/15/99", "1999-01-15"),
+        )
+        for raw, iso in cases:
+            self.assertEqual(dc._date(raw), iso, raw)
+        csv = HEADER + "\n" + row("2018 PORSCHE MACAN", "ISO1", "IN INVENTORY", "I1",
+                                  1, 20000, 0, 15000, 0, "2026-03-02T00:00:00", 0)
+        self.assertEqual(dc.parse(csv)[0]["date_in_stock"], "2026-03-02")
+
+    def test_a_spaced_minus_before_the_dollar_stays_negative(self):
+        self.assertEqual(dc._cents("- $1,200.50"), -120050)
+        self.assertEqual(dc._cents("-$ 1,200.50"), -120050)
+
     def test_excel_bom_does_not_hide_the_first_column(self):
         csv = "\ufeff" + HEADER + "\n" + row(
             "2018 PORSCHE MACAN", "BOM1", "IN INVENTORY", "B1", 1, 20000, 0, 15000, 0,
@@ -169,6 +190,15 @@ class Parsing(unittest.TestCase):
         self.assertEqual(v["make"], "BMW")
         self.assertIsNone(v["year"], "1899 is not a model year")
 
+    def test_xml_iso_timestamp_is_a_stock_date(self):
+        xml = """<inventory><vehicle>
+            <vin>1HGCR2F800A000099</vin>
+            <dateinstock>2026-03-15T00:00:00</dateinstock>
+            <vehiclecost>10000</vehiclecost>
+            <price>12000</price>
+        </vehicle></inventory>"""
+        self.assertEqual(dc.parse(xml)[0]["date_in_stock"], "2026-03-15")
+
 
 class Describe(unittest.TestCase):
     def test_names_the_cost_columns_it_found(self):
@@ -178,6 +208,18 @@ class Describe(unittest.TestCase):
         self.assertEqual(d["coverage"]["with_cost"], 1)
         self.assertEqual(d["warnings"], [])
         self.assertIn("VehicleCost", d["understood"])
+
+    def test_unreadable_dates_are_not_described_as_a_missing_column(self):
+        csv = ("VehicleInfo,Vin,AskingPrice,DateInStock\n"
+               "2018 PORSCHE MACAN,DTX,20000,not-a-date\n")
+        warning = " ".join(dc.describe(csv)["warnings"]).lower()
+        self.assertIn("dateinstock", warning)
+        self.assertNotIn("no date-in-stock column", warning)
+        iso = ("VehicleInfo,Vin,AskingPrice,VehicleCost,DateInStock\n"
+               "2018 PORSCHE MACAN,DTI,20000,15000,2026-06-30T00:00:00\n")
+        described = dc.describe(iso)
+        self.assertEqual(described["coverage"]["with_date_in_stock"], 1)
+        self.assertFalse(any("date" in w.lower() for w in described["warnings"]))
 
     def test_warns_loudly_when_there_is_no_cost_column(self):
         hdr = "VehicleInfo, Vin, InventoryStatus, AskingPrice, DateInStock"
@@ -447,6 +489,27 @@ class MoneyFindings(unittest.TestCase):
 
     def test_a_negative_price_is_not_a_margin(self):
         self.assertIsNone(inventory.margin_pct({"price_cents": -100, "cost_cents": 500}))
+
+    def test_an_iso_stock_date_still_counts_as_aged_capital(self):
+        csv = ("VehicleInfo,Vin,AskingPrice,VehicleCost,DateInStock\n"
+               "2018 PORSCHE MACAN,ISO1,20000,15000,2026-01-01T00:00:00\n"
+               "2016 LAND ROVER RANGE ROVER,ISO2,18000,14000,2026-02-01T00:00:00Z\n")
+        rows = dc.parse(csv)
+        for i, v in enumerate(rows, 1):
+            v["id"] = i
+        found = inventory.aged_capital(
+            {"id": 1}, rows, "2026-09-12T10:00:00", datetime.date(2026, 9, 12))
+        self.assertIsNotNone(found)
+        self.assertEqual(found[0]["impact_cents"], 1500000 + 1400000)
+
+    def test_a_future_stock_date_is_not_negative_days(self):
+        self.assertIsNone(inventory._days_in_stock(
+            {"date_in_stock": "2026-12-01"}, datetime.date(2026, 9, 12)))
+        # A datetime today used to raise inside the subtraction and come back
+        # as "no age", which dropped the unit out of every age rule.
+        self.assertEqual(inventory._days_in_stock(
+            {"date_in_stock": "2026-06-01"},
+            datetime.datetime(2026, 9, 12, 18, 0)), 103)
 
     def test_a_unit_that_left_the_export_drops_out_of_aged_capital(self):
         self._add(vin="OLD1", stock_no="SOLD1", cost_cents=1000000,
