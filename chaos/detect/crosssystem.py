@@ -50,36 +50,137 @@ def _norm(s):
     return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
 
 
+def _phrase_in(low, phrase):
+    """Whole-phrase match. 'ram' must not hit 'program', and 'ford' must not hit 'affordable'."""
+    phrase = _norm(phrase)
+    if not phrase:
+        return False
+    return re.search(rf"\b{re.escape(phrase)}\b", low) is not None
+
+
+def _identity(v):
+    if v.get("id") is not None:
+        return ("id", v["id"])
+    return ("row", v.get("vin"), v.get("stock_no"), v.get("year"),
+            v.get("make"), v.get("model"))
+
+
+def _model_in(low, model):
+    """The whole model, as words or as a compacted code (F-150 and F150).
+
+    Matching only the first word put a buyer who said "Macan" on a Macan S
+    when both were in stock, and it never matched F-150 at all — the first
+    token of "f 150" is a single letter, which the old length check threw away.
+    """
+    phrase = _norm(model)
+    if not phrase:
+        return False
+    alnum = re.sub(r"[^a-z0-9]", "", phrase)
+    if len(alnum) < 2:
+        return False
+    if len(alnum) < 3 and not any(ch.isdigit() for ch in alnum):
+        return False
+    if _phrase_in(low, phrase):
+        return True
+    compact = phrase.replace(" ", "")
+    if compact != phrase and len(compact) >= 3:
+        return _phrase_in(low, compact)
+    return False
+
+
 def match_vehicle(text, subject, vehicles_by_vin, vehicles_by_stock, vehicles):
-    """Which unit is this message about? Returns (vehicle, how, quote) or None."""
+    """Which unit is this message about? Returns (vehicle, how, quote) or None.
+
+    A match that could be two units is not a match. Naming the wrong car next
+    to a customer's name is the failure this module exists to avoid.
+    """
     blob = f"{subject or ''}\n{text or ''}"
     low = _norm(blob)
 
+    vin_hits = []
+    seen = set()
     for m in _VIN_RE.finditer(blob):
         vin = m.group(1).upper()
-        v = vehicles_by_vin.get(vin)
-        if v:
-            return v, "VIN quoted in the message", m.group(1)
-
-    for stock, v in vehicles_by_stock.items():
-        if len(stock) < MIN_STOCK_LEN:
+        v = vehicles_by_vin.get(vin) or vehicles_by_vin.get(m.group(1))
+        if not v:
+            for key, cand in vehicles_by_vin.items():
+                if (key or "").upper() == vin:
+                    v = cand
+                    break
+        if not v:
             continue
-        if re.search(rf"\b{re.escape(stock.lower())}\b", low):
-            return v, "stock number quoted in the message", stock
+        ident = _identity(v)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        vin_hits.append((v, m.group(1)))
+    if len(vin_hits) == 1:
+        v, quote = vin_hits[0]
+        return v, "VIN quoted in the message", quote
+    if len(vin_hits) > 1:
+        return None
 
-    # Year + make + model. All three, in the same message, and only for units
-    # still on the lot — two of the three is how you match the wrong car.
+    stock_hits = []
+    seen = set()
+    # The dict the caller built collapses two units that share a stock number.
+    # Walk the vehicles as well so that collision stays visible.
+    pairs = list(vehicles_by_stock.items())
+    known = {_identity(v) for _stock, v in pairs}
     for v in vehicles:
-        year, make, model = v.get("year"), _norm(v.get("make")), _norm(v.get("model"))
+        stock = v.get("stock_no")
+        if stock and _identity(v) not in known:
+            pairs.append((stock, v))
+            known.add(_identity(v))
+    for stock, v in pairs:
+        alnum = re.sub(r"[^a-z0-9]", "", (stock or "").lower())
+        if len(alnum) < MIN_STOCK_LEN:
+            continue
+        if not _phrase_in(low, stock):
+            continue
+        ident = _identity(v)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        stock_hits.append((v, stock))
+    if len(stock_hits) == 1:
+        v, quote = stock_hits[0]
+        return v, "stock number quoted in the message", quote
+    if len(stock_hits) > 1:
+        return None
+
+    # Year + make + model, each as a whole word. The longest model that is
+    # fully present wins, so "Macan S" beats "Macan" when the message said S.
+    # A tie between two units is no match.
+    hits = []
+    for v in vehicles:
+        year, make, model = v.get("year"), v.get("make"), v.get("model")
         if not (year and make and model):
             continue
-        model_head = model.split()[0] if model else ""
-        if len(model_head) < 3:
+        if not _phrase_in(low, str(year)):
             continue
-        if (str(year) in low and make in low and model_head in low):
-            return v, "year, make and model named in the message", \
-                f"{year} {v.get('make')} {v.get('model')}"
-    return None
+        if not _phrase_in(low, make):
+            continue
+        if not _model_in(low, model):
+            continue
+        hits.append((len(_norm(model)), v))
+    if not hits:
+        return None
+    best = max(h[0] for h in hits)
+    top = []
+    seen = set()
+    for score, v in hits:
+        if score != best:
+            continue
+        ident = _identity(v)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        top.append(v)
+    if len(top) != 1:
+        return None
+    v = top[0]
+    return v, "year, make and model named in the message", \
+        f"{v.get('year')} {v.get('make')} {v.get('model')}"
 
 
 def _days_in_stock(v, today):

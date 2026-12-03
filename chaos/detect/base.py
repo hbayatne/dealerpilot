@@ -16,12 +16,25 @@ SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 
 
 def parse_ts(value):
+    """Parse a timestamp into naive UTC.
+
+    Stored mail is naive UTC. A value that still carries an offset (or a ``Z``)
+    has to be converted before it is compared, or ``aware <= naive`` raises and
+    the detector that called us is swallowed as "no finding".
+    """
     if isinstance(value, datetime.datetime):
-        return value
-    try:
-        return datetime.datetime.fromisoformat((value or "").replace("Z", ""))
-    except Exception:
-        return None
+        dt = value
+    else:
+        raw = (value or "").strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.datetime.fromisoformat(raw)
+        except Exception:
+            return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 def business_hours_between(start, end):
@@ -74,7 +87,8 @@ def humanize_hours(h):
 def money(cents):
     if cents is None:
         return "value unknown"
-    return "${:,.0f}".format(cents / 100.0)
+    sign = "-" if cents < 0 else ""
+    return sign + "${:,.0f}".format(abs(cents) / 100.0)
 
 
 def evidence(occurred_at, label, detail, ref_kind=None, ref_id=None):

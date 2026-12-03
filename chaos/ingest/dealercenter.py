@@ -18,6 +18,7 @@ Two changes from the original, both deliberate:
   field stays None and every downstream finding says so.
 """
 import csv
+import datetime
 import io
 import re
 import xml.etree.ElementTree as ET
@@ -71,12 +72,87 @@ _RECON_COST_COLS = ("ReconCost", "ReconditioningCost", "RepairCost", "TotalRecon
 # Everything else in _COST_COLS is an acquisition figure with recon beside it.
 _TOTAL_COST_COLS = ("TotalCost",)
 _PRICE_COLS = ("SpecialPrice", "AdvertisingPrice", "AskingPrice", "VehiclePrice",
-               "InternetPrice", "ListPrice", "RetailPrice")
+               "InternetPrice", "ListPrice", "RetailPrice", "SellingPrice", "Price")
 _FLOORING_COLS = ("ActualFlooringCost", "EstimatedFlooringCost", "FlooringCost")
+# A count, when the export doesn't include the URLs themselves.
+_PHOTO_COUNT_COLS = ("PhotoCount", "NumPhotos", "NumberOfPhotos", "ImageCount")
 
 
 def _title(s):
-    return re.sub(r"[A-Za-z]+", lambda m: m.group(0).capitalize(), s) if s else s
+    """Title-case words, keeping short all-caps tokens (BMW, GMC, XLT, CR).
+
+    A naive capitalize turns the make on the finding into "Bmw" and the trim
+    into "Xlt". Those read as bugs to a dealer who knows the badge.
+    """
+    if not s:
+        return s
+
+    def piece(m):
+        w = m.group(0)
+        if w.isupper() and len(w) <= 3:
+            return w
+        return w.capitalize()
+
+    titled = re.sub(r"[A-Za-z]+", piece, s)
+    # CAB and VAN are words. The short-token rule above keeps them as CAB/VAN
+    # because they are three letters, which reads wrong in "Super Cab".
+    titled = re.sub(r"\bCAB\b", "Cab", titled)
+    titled = re.sub(r"\bVAN\b", "Van", titled)
+    # Short brands that are words, not initialisms. MINI is styled as MINI.
+    if titled.upper() == "KIA":
+        return "Kia"
+    if titled.upper() == "RAM":
+        return "Ram"
+    if titled.upper() == "MINI":
+        return "MINI"
+    return titled
+
+
+def _canon(name):
+    """'Vehicle Cost' and 'vehicle_cost' are the same column."""
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def _match_header(columns, candidates):
+    """The file's own header for the first candidate that is present."""
+    want = {_canon(c) for c in candidates}
+    found = {}
+    for col in columns:
+        ck = _canon(col)
+        if ck in want and ck not in found:
+            found[ck] = col
+    for c in candidates:
+        hit = found.get(_canon(c))
+        if hit:
+            return hit
+    return None
+
+
+def _index(row):
+    """Canonical header → (original header, stripped value). First non-empty wins."""
+    found = {}
+    for key, val in (row or {}).items():
+        ck = _canon(key)
+        if not ck:
+            continue
+        text = str(val).strip() if val is not None else ""
+        prev = found.get(ck)
+        if prev is None or (not prev[1] and text):
+            found[ck] = (str(key).strip(), text)
+    return found
+
+
+def _lookup(idx, names):
+    for name in names:
+        hit = idx.get(_canon(name))
+        if hit and hit[1] != "":
+            return hit
+    return None
+
+
+def _text(idx, *names):
+    hit = _lookup(idx, names)
+    return hit[1] if hit else ""
 
 
 def parse_vehicle_info(s):
@@ -106,27 +182,80 @@ def parse_vehicle_info(s):
     return year, _title(make) or None, _title(s.strip()) or None, _title(trim) or None
 
 
+def _valid_date(year, month, day):
+    try:
+        return datetime.date(int(year), int(month), int(day)).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
 def _date(v):
-    """'06/30/2026 00:00:00' or '2026-06-30' → ISO date."""
+    """'06/30/2026 00:00:00' or '2026-06-30' → ISO date.
+
+    Impossible dates (February 31, month 13) are dropped. Storing them makes
+    the unit look undated later, so it quietly falls out of every age rule.
+    """
     s = (v or "").strip().split()[0] if v else ""
-    m = re.match(r"(\d{1,2})/(\d{1,2})/(\d{4})", s)
+    if not s:
+        return None
+    m = re.match(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})$", s)
     if m:
         mo, da, yr = m.groups()
-        return f"{yr}-{int(mo):02d}-{int(da):02d}"
-    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
+        return _valid_date(yr, mo, da)
+    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})$", s)
     if m:
         yr, mo, da = m.groups()
-        return f"{yr}-{int(mo):02d}-{int(da):02d}"
+        return _valid_date(yr, mo, da)
     return None
 
 
 def _num(v):
+    """First number in `v`, or None.
+
+    Parentheses and a trailing minus are accounting negatives. So is a minus
+    sitting in front of a currency symbol (`-$1,200`) — reading that as a
+    positive cost invents margin on a unit that is underwater.
+    """
     if v is None:
         return None
-    m = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(v))
+    s = str(v).strip()
+    if not s:
+        return None
+    neg = False
+    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        neg = True
+        s = s[1:-1].strip()
+    s = s.replace("\u2212", "-").replace("$", "").replace(",", "").strip()
+    if s.endswith("-") and not s.startswith("-"):
+        neg = True
+        s = s[:-1].strip()
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
     if not m:
         return None
-    return float(m.group(0).replace(",", ""))
+    n = float(m.group(0))
+    if neg and n > 0:
+        n = -n
+    return n
+
+
+def _year(v):
+    n = _num(v)
+    if n is None:
+        return None
+    y = int(n)
+    return y if 1900 <= y <= 2100 else None
+
+
+def _status(raw):
+    key = (raw or "").strip().upper()
+    if key in _STATUS:
+        return _STATUS[key]
+    # "SOLD/FUNDED" and "SOLD PENDING" are not frontline. "UNSOLD" is not sold.
+    if re.search(r"\bSOLD\b", key):
+        return "sold"
+    if "RECON" in key:
+        return "recon"
+    return "frontline"
 
 
 def _cents(v):
@@ -140,40 +269,67 @@ def _cents(v):
     return None if n is None else int(round(n * 100))
 
 
-def _first_cents(row, cols):
+def _first_cents(idx, cols):
     for col in cols:
-        if col in row:
-            c = _cents(row.get(col))
-            if c is not None:
-                return c, col
+        hit = idx.get(_canon(col))
+        if not hit:
+            continue
+        c = _cents(hit[1])
+        if c is not None:
+            return c, hit[0]
     return None, None
 
 
-def _price_cents(row):
-    """Advertised price: Special, then Advertising, then Asking, then Vehicle."""
+def _price_cents(idx):
+    """Advertised price: Special, then Advertising, then Asking, then Vehicle.
+
+    Zero and negative are not a price. The next column is tried so a blank
+    special doesn't hide the asking price, and a credit in one column doesn't
+    become the advertised number.
+    """
     for col in _PRICE_COLS:
-        c = _cents(row.get(col))
+        hit = idx.get(_canon(col))
+        if not hit:
+            continue
+        c = _cents(hit[1])
         if c and c > 0:
             return c
     return None
 
 
-def _photo_count(row):
+def _is_photo_url(token):
+    low = token.lower()
+    return low.startswith("http://") or low.startswith("https://") or token.startswith("//")
+
+
+def _photo_count(idx):
+    bare = None
     for col in _PHOTO_COLS:
-        raw = (row.get(col) or "").strip()
-        if raw:
-            return len([u for u in _PHOTO_SPLIT.split(raw) if u.lower().startswith("http")])
-    return 0
+        hit = idx.get(_canon(col))
+        if not hit or not hit[1]:
+            continue
+        raw = hit[1].strip()
+        urls = [u for u in _PHOTO_SPLIT.split(raw) if _is_photo_url(u)]
+        if urls:
+            return len(urls)
+        if bare is None and re.fullmatch(r"\d+", raw):
+            bare = int(raw)
+    for col in _PHOTO_COUNT_COLS:
+        hit = idx.get(_canon(col))
+        if not hit or str(hit[1]).strip() == "":
+            continue
+        raw = str(hit[1]).strip()
+        if re.fullmatch(r"\d+", raw):
+            return int(raw)
+    return 0 if bare is None else bare
 
 
-def _details(row):
+def _details(idx):
     out = {}
     for key, cols in _DETAIL_COLS.items():
-        for col in cols:
-            val = (row.get(col) or "").strip()
-            if val:
-                out[key] = val
-                break
+        hit = _lookup(idx, cols)
+        if hit:
+            out[key] = hit[1]
     return out
 
 
@@ -190,17 +346,24 @@ def _should_add_recon(cost_col, add_recon=None):
     """
     if add_recon is not None:
         return bool(add_recon)
-    return cost_col not in _TOTAL_COST_COLS
+    # "Total Cost" and "TotalCost" are the same claim. Comparing the raw header
+    # missed the spaced form and added recon on top of a number that already
+    # contained it.
+    if not cost_col:
+        return True
+    return _canon(cost_col) not in {_canon(c) for c in _TOTAL_COST_COLS}
 
 
-def cost_basis(columns, add_recon=None):
+def cost_basis(columns, add_recon=None, used_cost=None, used_recon=None):
     """Which columns the money comes from, and whether recon was added.
 
     Returned by `describe` so the operator sees the arithmetic before importing
-    rather than reverse-engineering it from a dashboard.
+    rather than reverse-engineering it from a dashboard. `used_cost` is the
+    column a parsed row actually took its number from, which wins over a header
+    that is present but blank.
     """
-    cost_col = next((c for c in _COST_COLS if c in columns), None)
-    recon_col = next((c for c in _RECON_COST_COLS if c in columns), None)
+    cost_col = used_cost or _match_header(columns, _COST_COLS)
+    recon_col = used_recon or _match_header(columns, _RECON_COST_COLS)
     added = bool(recon_col) and _should_add_recon(cost_col, add_recon)
     if not cost_col:
         sentence = "No cost column found, so cost is unknown for every unit."
@@ -217,47 +380,65 @@ def cost_basis(columns, add_recon=None):
             "sentence": sentence}
 
 
+def _money_fields(idx, add_recon):
+    """Cost, recon and the column names, shared by CSV rows and XML elements."""
+    cost_cents, cost_col = _first_cents(idx, _COST_COLS)
+    recon_cents, recon_col = _first_cents(idx, _RECON_COST_COLS)
+    add_here = _should_add_recon(cost_col, add_recon)
+    flooring_cents, _ = _first_cents(idx, _FLOORING_COLS)
+    total = None if cost_cents is None else cost_cents + ((recon_cents or 0) if add_here else 0)
+    return total, flooring_cents, cost_col, recon_col, recon_cents, add_here
+
+
+def _apply_cost_details(details, cost_col, recon_col, recon_cents, add_here):
+    if recon_cents is not None:
+        details["recon_cost_cents"] = recon_cents
+    if recon_col:
+        details["recon_column"] = recon_col
+    if cost_col:
+        details["cost_column"] = cost_col
+        details["recon_added"] = bool(recon_cents is not None and add_here)
+    return details
+
+
 def map_row(row, add_recon=None):
     """One header-keyed CSV row → a vehicle dict, or None when unusable."""
-    vin = (row.get("Vin") or row.get("VIN") or "").strip().upper()
-    info = row.get("VehicleInfo") or ""
-    stock = (row.get("StockNumber") or row.get("Stock") or "").strip()
-    if not vin and not info.strip() and not stock:
+    idx = _index(row)
+    vin = _text(idx, "Vin", "VIN").upper()
+    info = _text(idx, "VehicleInfo")
+    stock = _text(idx, "StockNumber", "Stock")
+    if not vin and not info and not stock:
         return None
     year, make, model, trim = parse_vehicle_info(info)
     if year is None:
-        year = int(_num(row.get("Year")) or 0) or None
-    make = make or (row.get("Make") or "").strip() or None
-    model = model or (row.get("Model") or "").strip() or None
+        year = _year(_text(idx, "Year"))
+    if not make:
+        make = _title(_text(idx, "Make")) or None
+    if not model:
+        model = _title(_text(idx, "Model")) or None
 
-    cost_cents, cost_col = _first_cents(row, _COST_COLS)
-    recon_cents, recon_col = _first_cents(row, _RECON_COST_COLS)
-    add_recon_here = _should_add_recon(cost_col, add_recon)
-    flooring_cents, _ = _first_cents(row, _FLOORING_COLS)
-    mileage = _num(row.get("Mileage") or row.get("Odometer"))
+    cost_cents, flooring_cents, cost_col, recon_col, recon_cents, add_here = \
+        _money_fields(idx, add_recon)
+    mileage = _num(_text(idx, "Mileage", "Odometer") or None)
+    if mileage is not None and mileage < 0:
+        mileage = None
 
-    details = _details(row)
-    if recon_cents is not None:
-        details["recon_cost_cents"] = recon_cents
-    if cost_col:
-        details["cost_column"] = cost_col
-        details["recon_added"] = bool(recon_cents is not None and add_recon_here)
+    details = _apply_cost_details(_details(idx), cost_col, recon_col, recon_cents, add_here)
 
     return {
         "source": "dealercenter",
         "vin": vin or None,
         "stock_no": stock or None,
         "year": year, "make": make, "model": model, "trim": trim,
-        "mileage": int(mileage) if mileage is not None else None,
-        "price_cents": _price_cents(row),
+        "mileage": int(round(mileage)) if mileage is not None else None,
+        "price_cents": _price_cents(idx),
         # What is actually tied up in the unit. Recon is added only when the
         # cost column is an acquisition figure — see `_should_add_recon`.
-        "cost_cents": (None if cost_cents is None
-                       else cost_cents + ((recon_cents or 0) if add_recon_here else 0)),
+        "cost_cents": cost_cents,
         "flooring_cents": flooring_cents,
-        "status": _STATUS.get((row.get("InventoryStatus") or "").strip().upper(), "frontline"),
-        "date_in_stock": _date(row.get("DateInStock") or row.get("StockDate")),
-        "photo_count": _photo_count(row),
+        "status": _status(_text(idx, "InventoryStatus")),
+        "date_in_stock": _date(_text(idx, "DateInStock", "StockDate") or None),
+        "photo_count": _photo_count(idx),
         "details": details,
     }
 
@@ -271,14 +452,18 @@ def _sniff(text):
 def parse_csv(text, add_recon=None):
     """Parse a DealerCenter CSV/TSV export. Delimiter is auto-detected and
     headers are stripped, because real exports arrive with leading spaces."""
+    text = _strip_bom(text)
     if not text or not text.strip():
         return []
     delim = _sniff(text)
-    reader = csv.reader(io.StringIO(text), delimiter=delim)
+    # skipinitialspace so a quoted accounting value after ", " is one field.
+    # Without it, "($15,993.50)" splits on the thousands separator and the
+    # minus is parsed as two positive numbers that get added together.
+    reader = csv.reader(io.StringIO(text), delimiter=delim, skipinitialspace=True)
     rows = list(reader)
     if not rows:
         return []
-    header = [h.strip() for h in rows[0]]
+    header = [h.strip().lstrip("\ufeff") for h in rows[0]]
     out = []
     for raw in rows[1:]:
         if not any((c or "").strip() for c in raw):
@@ -291,52 +476,87 @@ def parse_csv(text, add_recon=None):
     return out
 
 
-def _xtext(el, *names):
-    want = {n.lower() for n in names}
+def _strip_bom(text):
+    text = text or ""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text
+
+
+def _xfields(el):
+    """Direct children, canonical tag → (tag, text). First occurrence wins."""
+    out = {}
     for child in el:
-        if child.tag.split("}")[-1].lower() in want:
-            return (child.text or "").strip() or None
-    return None
+        tag = child.tag.split("}")[-1]
+        ck = _canon(tag)
+        if not ck or ck in out:
+            continue
+        out[ck] = (tag, (child.text or "").strip())
+    return out
 
 
-def parse_xml(text):
+def parse_xml(text, add_recon=None):
     """Best-effort extraction from an XML inventory feed — any element carrying
-    a VIN child. Some DealerCenter exports and syndication feeds are XML."""
+    a VIN child. Some DealerCenter exports and syndication feeds are XML.
+
+    Money follows the same rules as the CSV path: recon is added only when the
+    cost element is an acquisition figure, and a mileage of 0 stays 0.
+    """
     try:
         root = ET.fromstring(text)
     except Exception:
         return []
     out, seen = [], set()
     for el in root.iter():
-        vin = (_xtext(el, "vin", "vehicleidentificationnumber") or "").upper()
+        fields = _xfields(el)
+        vin_hit = fields.get("vin") or fields.get("vehicleidentificationnumber")
+        vin = (vin_hit[1] if vin_hit else "").upper()
         if not vin or len(vin) < 11 or vin in seen:
             continue
         seen.add(vin)
-        cost = _cents(_xtext(el, "cost", "vehiclecost", "unitcost"))
+        cost_cents, flooring_cents, cost_col, recon_col, recon_cents, add_here = \
+            _money_fields(fields, add_recon)
+        miles_hit = fields.get("mileage") or fields.get("odometer") or fields.get("miles")
+        mileage = _num(miles_hit[1] if miles_hit else None)
+        if mileage is not None and mileage < 0:
+            mileage = None
+        year_hit = fields.get("year")
+        stock_hit = fields.get("stocknumber") or fields.get("stock")
+        make_hit = fields.get("make")
+        model_hit = fields.get("model")
+        trim_hit = fields.get("trim")
+        date_hit = fields.get("dateinstock") or fields.get("stockdate")
+        status_hit = fields.get("inventorystatus")
+        photos = _photo_count(fields)
+        if not photos:
+            photos = len([c for c in el
+                          if _canon(c.tag.split("}")[-1]) in
+                          ("image", "photo", "imageurl", "photourl")])
         out.append({
-            "source": "dealercenter", "vin": vin,
-            "stock_no": _xtext(el, "stocknumber", "stock"),
-            "year": int(_num(_xtext(el, "year")) or 0) or None,
-            "make": _xtext(el, "make"), "model": _xtext(el, "model"),
-            "trim": _xtext(el, "trim"),
-            "mileage": int(_num(_xtext(el, "mileage", "odometer", "miles")) or 0) or None,
-            "price_cents": _cents(_xtext(el, "price", "sellingprice", "askingprice")),
-            "cost_cents": cost,
-            "flooring_cents": None,
-            "status": "frontline",
-            "date_in_stock": _date(_xtext(el, "dateinstock", "stockdate")),
-            "photo_count": len([c for c in el
-                                if c.tag.split("}")[-1].lower() in
-                                ("image", "photo", "imageurl", "photourl")]),
-            "details": {},
+            "source": "dealercenter",
+            "vin": vin,
+            "stock_no": stock_hit[1] if stock_hit and stock_hit[1] else None,
+            "year": _year(year_hit[1] if year_hit else None),
+            "make": _title(make_hit[1]) if make_hit and make_hit[1] else None,
+            "model": _title(model_hit[1]) if model_hit and model_hit[1] else None,
+            "trim": _title(trim_hit[1]) if trim_hit and trim_hit[1] else None,
+            "mileage": int(round(mileage)) if mileage is not None else None,
+            "price_cents": _price_cents(fields),
+            "cost_cents": cost_cents,
+            "flooring_cents": flooring_cents,
+            "status": _status(status_hit[1] if status_hit else ""),
+            "date_in_stock": _date(date_hit[1] if date_hit else None),
+            "photo_count": photos,
+            "details": _apply_cost_details({}, cost_col, recon_col, recon_cents, add_here),
         })
     return out
 
 
 def parse(text, add_recon=None):
     """Parse whichever format the export arrived in."""
-    if (text or "").lstrip().startswith("<"):
-        return parse_xml(text)
+    text = _strip_bom(text)
+    if text.lstrip().startswith("<"):
+        return parse_xml(text, add_recon=add_recon)
     return parse_csv(text, add_recon=add_recon)
 
 
@@ -347,7 +567,8 @@ def describe(text, sample=3, add_recon=None):
     understood — especially the cost ones — rather than discovering after the
     fact that the money column was named something we didn't look for.
     """
-    t = (text or "").lstrip()
+    text = _strip_bom(text)
+    t = text.lstrip()
     if not t:
         return {"ok": False, "error": "That file was empty."}
     is_xml = t.startswith("<")
@@ -356,39 +577,62 @@ def describe(text, sample=3, add_recon=None):
     if not is_xml:
         delim = _sniff(text)
         first = (text.splitlines() or [""])[0]
-        columns = [h.strip() for h in next(csv.reader(io.StringIO(first), delimiter=delim), [])]
+        columns = [h.strip().lstrip("\ufeff") for h in
+                   next(csv.reader(io.StringIO(first), delimiter=delim,
+                                   skipinitialspace=True), [])]
 
+    cost_canons = {_canon(c) for c in _COST_COLS}
+    recon_canons = {_canon(c) for c in _RECON_COST_COLS}
+    price_canons = {_canon(c) for c in _PRICE_COLS}
+    floor_canons = {_canon(c) for c in _FLOORING_COLS}
+    photo_canons = {_canon(c) for c in _PHOTO_COLS + _PHOTO_COUNT_COLS}
+    plain = {"vehicleinfo", "year", "make", "model", "mileage", "odometer",
+             "inventorystatus", "dateinstock", "stockdate", "stocknumber", "stock"}
     known = {}
     for col in columns:
-        low = col.lower()
-        if low in ("vin",):
+        ck = _canon(col)
+        if ck == "vin":
             known[col] = "VIN"
-        elif col in _COST_COLS:
+        elif ck in cost_canons:
             known[col] = "cost"
-        elif col in _RECON_COST_COLS:
+        elif ck in recon_canons:
             known[col] = "recon cost"
-        elif col in _PRICE_COLS:
+        elif ck in price_canons:
             known[col] = "price"
-        elif col in _FLOORING_COLS:
+        elif ck in floor_canons:
             known[col] = "flooring cost"
-        elif col in _PHOTO_COLS:
+        elif ck in photo_canons:
             known[col] = "photos"
-        elif low in ("vehicleinfo", "year", "make", "model", "mileage", "odometer",
-                     "inventorystatus", "dateinstock", "stockdate", "stocknumber", "stock"):
-            known[col] = low
+        elif ck in plain:
+            known[col] = ck
         else:
             for key, cols in _DETAIL_COLS.items():
-                if col in cols:
+                if ck in {_canon(c) for c in cols}:
                     known[col] = f"details · {key}"
                     break
 
+    def _sole(key):
+        vals = {(v.get("details") or {}).get(key) for v in vehicles}
+        vals.discard(None)
+        return next(iter(vals)) if len(vals) == 1 else None
+
+    basis = cost_basis(columns, add_recon,
+                       used_cost=_sole("cost_column"), used_recon=_sole("recon_column"))
     priced = [v for v in vehicles if v.get("price_cents")]
     costed = [v for v in vehicles if v.get("cost_cents") is not None]
     dated = [v for v in vehicles if v.get("date_in_stock")]
+    if not basis["cost_column"] and not costed:
+        cost_warning = ("No cost column found — we cannot show margin or capital tied up. "
+                        f"Looked for: {', '.join(_COST_COLS)}.")
+    elif not costed:
+        cost_warning = (f"{basis['cost_column']} is present but blank for every unit, "
+                        "so cost is unknown.")
+    else:
+        cost_warning = None
     return {
         "ok": True,
         "format": "xml" if is_xml else "csv",
-        "cost_basis": cost_basis(columns, add_recon),
+        "cost_basis": basis,
         "vehicles": len(vehicles),
         "columns": columns,
         "understood": known,
@@ -402,8 +646,7 @@ def describe(text, sample=3, add_recon=None):
         # Said plainly, because these two gaps are the difference between a
         # financial picture and a list of cars.
         "warnings": [w for w in [
-            ("No cost column found — we cannot show margin or capital tied up. "
-             f"Looked for: {', '.join(_COST_COLS)}." if not costed else None),
+            cost_warning,
             ("No date-in-stock column found — we cannot age the inventory. "
              "Looked for: DateInStock, StockDate." if not dated else None),
         ] if w],

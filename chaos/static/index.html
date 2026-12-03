@@ -134,7 +134,11 @@ footer{padding:36px 0;color:var(--muted);font-size:13px;text-align:center}
 <script>
 const $ = (s,r=document)=>r.querySelector(s);
 const esc = s => String(s??"").replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const money = c => c==null ? null : "$"+Math.round(c/100).toLocaleString();
+const money = c => {
+  if(c==null) return null;
+  const n=Math.round(c/100);
+  return (n<0?"-":"")+"$"+Math.abs(n).toLocaleString();
+};
 const State = {brand:{}, user:null, orgs:[], org:null, report:null, tab:"home", scanResult:null};
 
 async function api(path, opts={}){
@@ -742,7 +746,7 @@ async function renderInventory(){
       <code>VehicleCost</code> and add <code>ReconCost</code> when it's there.</p>
     <div class="row" style="margin-top:14px">
       <button class="primary" onclick="showUpload()">Upload DealerCenter export</button>
-      ${vs.length?`<span class="small muted">${vs.length} units loaded</span>`:''}
+      ${vs.length?`<span class="small muted">${st.active??vs.length} active${(st.total||0)>(st.active||0)?` · ${(st.total||0)-(st.active||0)} sold`:''}</span>`:''}
     </div>
     <div id="uploadBox"></div>
   </div>
@@ -762,7 +766,7 @@ async function renderInventory(){
     <table><thead><tr><th>Unit</th><th>Days</th><th>Price</th><th>Cost</th><th>Margin</th><th>Status</th></tr></thead>
     <tbody>${vs.map(v=>{
       const name=[v.year,v.make,v.model].filter(Boolean).join(' ')||v.vin||'—';
-      const aged=(v.days_in_stock||0)>=90;
+      const aged=v.status!=='sold' && (v.days_in_stock||0)>=90;
       const neg=v.margin_pct!==null&&v.margin_pct<0;
       return `<tr>
         <td><strong>${esc(name)}</strong>
@@ -771,7 +775,7 @@ async function renderInventory(){
         <td class="small">${v.price_cents?money(v.price_cents):'<span class="muted">no price</span>'}</td>
         <td class="small">${v.cost_cents!=null?money(v.cost_cents):'<span class="muted">not in export</span>'}</td>
         <td class="small" ${neg?'style="color:var(--crit);font-weight:600"':''}>${v.margin_pct!==null&&v.margin_pct!==undefined?v.margin_pct+'%':'—'}</td>
-        <td class="small muted">${esc(v.status||'')}${v.photo_count?'':' · no photos'}</td>
+        <td class="small muted">${esc(v.status||'')}${v.status==='sold'||v.photo_count?'':' · no photos'}</td>
       </tr>`;}).join('')}</tbody></table>
   </div>`:`<div class="card"><p class="muted">No inventory loaded yet. Upload your export above,
     or <a href="#" onclick="makeDealerDemo();return false">see it with a sample dealership</a>.</p></div>`}`;
@@ -850,8 +854,9 @@ async function doImport(btn){
     if(_pendingRecon!==null) ibody.add_recon=_pendingRecon;
     const r=await api(`/api/orgs/${State.org.id}/inventory/import`,
       {method:'POST',body:JSON.stringify(ibody)});
+    const retired=r.retired?`, ${r.retired} marked sold because they were not in this export`:'';
     $('#impMsg').innerHTML=`<div class="ok">Imported ${r.imported} vehicles
-      (${r.created} new, ${r.updated} updated). Running a scan…</div>`;
+      (${r.created} new, ${r.updated} updated${retired}). Running a scan…</div>`;
     await api(`/api/orgs/${State.org.id}/scan`,{method:'POST'});
     setTimeout(async()=>{ await loadReport(); go('home'); }, 2500);
   }catch(err){ $('#impMsg').innerHTML=`<div class="err">${esc(err.message)}</div>`; }

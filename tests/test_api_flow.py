@@ -140,7 +140,10 @@ class ApiFlow(unittest.TestCase):
         org = db.get_org(oid)
         msgs, _ = demo.build(datetime.datetime(2026, 9, 9, 10, 0))
         pipeline.ingest(org, msgs)
+        db.upsert_vehicle(oid, {"vin": "1HGCR2F800A000003", "status": "frontline",
+                                "cost_cents": 1000000})
         self.assertGreater(db.message_count(oid), 0)
+        self.assertEqual(db.vehicle_count(oid), 1)
 
         t = c.get(f"/api/orgs/{oid}/transparency").json()
         self.assertIn("does_not_store", t["integrations"][0])
@@ -148,6 +151,8 @@ class ApiFlow(unittest.TestCase):
         self.assertEqual(c.delete(f"/api/orgs/{oid}/data").status_code, 200)
         self.assertEqual(db.message_count(oid), 0)
         self.assertEqual(len(db.entities(oid)), 0)
+        self.assertEqual(db.vehicle_count(oid), 0,
+                         "wiping ingested data has to take the lot with it")
 
 
 if __name__ == "__main__":
