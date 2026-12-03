@@ -82,6 +82,93 @@ class Parsing(unittest.TestCase):
             "01/01/2026", 0).replace(", ", "\t")
         self.assertEqual(len(dc.parse(tsv)), 1)
 
+    def test_short_badges_stay_badges(self):
+        y, mk, md, tr = dc.parse_vehicle_info("2020 BMW X5 SPORT UTILITY 4D")
+        self.assertEqual((y, mk, md), (2020, "BMW", "X5"))
+        self.assertEqual(tr, "Sport Utility 4D")
+        self.assertEqual(dc.parse_vehicle_info("2021 GMC SIERRA 1500 CREW CAB")[1], "GMC")
+        _y, _m, model, trim = dc.parse_vehicle_info("2020 FORD F-150 XLT SUPER CAB")
+        self.assertEqual(model, "F-150 XLT")
+        self.assertEqual(trim, "Super Cab")
+
+    def test_accounting_negatives_stay_negative(self):
+        """A minus hidden by a currency symbol or parentheses is still a minus.
+
+        Reading it as a positive cost invents margin on a unit that is underwater.
+        """
+        # Quoted, because the thousands separator is the delimiter.
+        csv = (HEADER + "\n2018 PORSCHE MACAN, NEG1, IN INVENTORY, N1, 1, 20000, 0, "
+               "\"($15,993.50)\", 0, 01/01/2026, 0,")
+        self.assertEqual(dc.parse(csv)[0]["cost_cents"], -1599350)
+        csv = (HEADER + "\n2018 PORSCHE MACAN, NEG2, IN INVENTORY, N2, 1, 20000, 0, "
+               "\"-$1,200.50\", 0, 01/01/2026, 0,")
+        self.assertEqual(dc.parse(csv)[0]["cost_cents"], -120050)
+
+    def test_impossible_dates_are_not_stored(self):
+        csv = HEADER + "\n" + row("2018 PORSCHE MACAN", "DT1", "IN INVENTORY", "D1",
+                                  1, 20000, 0, 15000, 0, "02/31/2026", 0)
+        self.assertIsNone(dc.parse(csv)[0]["date_in_stock"])
+        self.assertIsNone(dc._date("2026-13-01"))
+
+    def test_excel_bom_does_not_hide_the_first_column(self):
+        csv = "\ufeff" + HEADER + "\n" + row(
+            "2018 PORSCHE MACAN", "BOM1", "IN INVENTORY", "B1", 1, 20000, 0, 15000, 0,
+            "01/01/2026", 0)
+        v = dc.parse(csv)[0]
+        self.assertEqual(v["make"], "Porsche")
+        self.assertEqual(v["vin"], "BOM1")
+        self.assertIn("VehicleInfo", dc.describe(csv)["understood"])
+
+    def test_spaced_headers_are_the_same_columns(self):
+        csv = ("VehicleInfo,Vin,Vehicle Cost,Recon Cost,AskingPrice,DateInStock\n"
+               "2018 PORSCHE MACAN,SP1,15000,900,20000,01/01/2026")
+        v = dc.parse(csv)[0]
+        self.assertEqual(v["cost_cents"], 1590000)
+        self.assertTrue(v["details"]["recon_added"])
+        total = ("VehicleInfo,Vin,Total Cost,Recon Cost,AskingPrice,DateInStock\n"
+                 "2018 PORSCHE MACAN,SP2,15000,900,20000,01/01/2026")
+        v = dc.parse(total)[0]
+        self.assertEqual(v["cost_cents"], 1500000, "a spaced total already includes recon")
+        self.assertFalse(v["details"]["recon_added"])
+
+    def test_sold_pending_is_not_frontline(self):
+        csv = HEADER + "\n" + row("2018 PORSCHE MACAN", "SPEND", "SOLD PENDING", "P1",
+                                  1, 20000, 0, 15000, 0, "01/01/2026", 0)
+        self.assertEqual(dc.parse(csv)[0]["status"], "sold")
+
+    def test_a_photo_count_and_protocol_relative_urls_count(self):
+        csv = HEADER + "\n" + row("2018 PORSCHE MACAN", "PH1", "IN INVENTORY", "P1",
+                                  1, 20000, 0, 15000, 0, "01/01/2026", 0, "4")
+        self.assertEqual(dc.parse(csv)[0]["photo_count"], 4)
+        csv = HEADER + "\n" + row(
+            "2018 PORSCHE MACAN", "PH2", "IN INVENTORY", "P2", 1, 20000, 0, 15000, 0,
+            "01/01/2026", 0, "//cdn.example/a.jpg|//cdn.example/b.jpg")
+        self.assertEqual(dc.parse(csv)[0]["photo_count"], 2)
+
+    def test_blank_cost_column_is_not_described_as_missing(self):
+        csv = ("VehicleInfo,Vin,VehicleCost,AskingPrice,DateInStock\n"
+               "2018 PORSCHE MACAN,BL1,,20000,01/01/2026")
+        warning = " ".join(dc.describe(csv)["warnings"]).lower()
+        self.assertIn("blank", warning)
+        self.assertNotIn("no cost column", warning)
+
+    def test_xml_keeps_zero_mileage_and_adds_recon(self):
+        xml = """<inventory><vehicle>
+            <vin>1HGCR2F800A000003</vin>
+            <mileage>0</mileage>
+            <vehiclecost>10000</vehiclecost>
+            <reconcost>500</reconcost>
+            <price>12000</price>
+            <make>BMW</make>
+            <year>1899</year>
+        </vehicle></inventory>"""
+        v = dc.parse(xml)[0]
+        self.assertEqual(v["mileage"], 0)
+        self.assertEqual(v["cost_cents"], 1050000)
+        self.assertEqual(v["price_cents"], 1200000)
+        self.assertEqual(v["make"], "BMW")
+        self.assertIsNone(v["year"], "1899 is not a model year")
+
 
 class Describe(unittest.TestCase):
     def test_names_the_cost_columns_it_found(self):
@@ -177,6 +264,42 @@ class CostBasis(unittest.TestCase):
         self.assertEqual(c.get(f"/api/orgs/{oid}/inventory").json()["vehicles"][0]["cost_cents"],
                          1500000)
 
+    def test_a_later_export_marks_missing_units_sold(self):
+        """Active Inventory is a snapshot. A unit that left the file left the lot.
+
+        Leaving it frontline keeps its cost inside "capital tied up" after the
+        car is gone.
+        """
+        from fastapi.testclient import TestClient
+        from chaos import ratelimit
+        from chaos.app import app
+        ratelimit.reset()
+        c = TestClient(app)
+        c.post("/api/signup", json={"email": "retire@x.test", "password": "password1234",
+                                    "name": "R"})
+        oid = c.post("/api/orgs", json={"name": "Retire Motors",
+                                        "industry": "Automotive"}).json()["org"]["id"]
+        first = (HEADER + "\n"
+                 + row("2018 PORSCHE MACAN", "RETIREKEEP0000001", "IN INVENTORY", "KEEP",
+                       1, 20000, 0, 15000, 0, "01/01/2026", 0) + "\n"
+                 + row("2016 LAND ROVER RANGE ROVER", "RETIREGONE0000002", "IN INVENTORY",
+                       "GONE", 1, 20000, 0, 18000, 0, "01/01/2026", 0))
+        r = c.post(f"/api/orgs/{oid}/inventory/import",
+                   json={"content": first, "filename": "a.csv"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["retired"], 0)
+        second = HEADER + "\n" + row(
+            "2018 PORSCHE MACAN", "RETIREKEEP0000001", "IN INVENTORY", "KEEP",
+            1, 19000, 0, 15000, 0, "01/01/2026", 0)
+        r = c.post(f"/api/orgs/{oid}/inventory/import",
+                   json={"content": second, "filename": "b.csv"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["retired"], 1)
+        statuses = {v["vin"]: v["status"]
+                    for v in c.get(f"/api/orgs/{oid}/inventory").json()["vehicles"]}
+        self.assertEqual(statuses["RETIREKEEP0000001"], "frontline")
+        self.assertEqual(statuses["RETIREGONE0000002"], "sold")
+
 
 class Storage(unittest.TestCase):
     def setUp(self):
@@ -204,6 +327,55 @@ class Storage(unittest.TestCase):
         other = db.create_org("Other lot", user_id=self.uid)
         db.upsert_vehicle(self.oid, {"vin": "V00000000000000A1", "status": "frontline"})
         self.assertEqual(db.vehicle_count(other), 0)
+
+    def test_a_vin_that_shows_up_later_does_not_duplicate_the_unit(self):
+        db.upsert_vehicle(self.oid, {"stock_no": "S2", "price_cents": 100,
+                                     "status": "frontline"})
+        db.upsert_vehicle(self.oid, {"vin": "ABC123DEF456GHI78", "stock_no": "S2",
+                                     "price_cents": 150, "status": "frontline"})
+        rows = db.vehicles(self.oid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["vin"], "ABC123DEF456GHI78")
+        self.assertEqual(rows[0]["price_cents"], 150)
+
+    def test_a_later_file_without_the_vin_does_not_wipe_it(self):
+        db.upsert_vehicle(self.oid, {"vin": "ABC123DEF456GHI78", "stock_no": "s1",
+                                     "price_cents": 100, "status": "frontline"})
+        db.upsert_vehicle(self.oid, {"stock_no": "S1", "price_cents": 200,
+                                     "status": "frontline"})
+        rows = db.vehicles(self.oid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["vin"], "ABC123DEF456GHI78")
+        self.assertEqual(rows[0]["price_cents"], 200)
+
+    def test_a_reused_stock_number_does_not_merge_two_vins(self):
+        db.upsert_vehicle(self.oid, {"vin": "VIN11111111111111A", "stock_no": "STK1",
+                                     "status": "frontline"})
+        db.upsert_vehicle(self.oid, {"vin": "VIN22222222222222B", "stock_no": "STK1",
+                                     "status": "frontline"})
+        self.assertEqual(db.vehicle_count(self.oid), 2)
+
+    def test_missing_from_an_overlapping_export_are_marked_sold(self):
+        keep = {"vin": "AAA11111111111111", "stock_no": "KEEP", "status": "frontline",
+                "cost_cents": 500}
+        gone = {"vin": "BBB22222222222222", "stock_no": "GONE", "status": "frontline",
+                "cost_cents": 800}
+        db.upsert_vehicle(self.oid, keep)
+        db.upsert_vehicle(self.oid, gone)
+        other = db.create_org("Other lot", user_id=self.uid)
+        db.upsert_vehicle(other, {"vin": "CCC33333333333333", "stock_no": "C",
+                                  "status": "frontline"})
+        self.assertEqual(db.retire_vehicles_missing_from(self.oid, [keep]), 1)
+        statuses = {v["vin"]: v["status"] for v in db.vehicles(self.oid)}
+        self.assertEqual(statuses["AAA11111111111111"], "frontline")
+        self.assertEqual(statuses["BBB22222222222222"], "sold")
+        self.assertEqual(db.vehicles(other)[0]["status"], "frontline")
+        # A file that shares nothing with this lot must not wipe it.
+        self.assertEqual(db.retire_vehicles_missing_from(
+            self.oid, [{"vin": "ZZZ99999999999999", "stock_no": "Z"}]), 0)
+        self.assertEqual(
+            next(v["status"] for v in db.vehicles(self.oid)
+                 if v["vin"] == "AAA11111111111111"), "frontline")
 
 
 class MoneyFindings(unittest.TestCase):
@@ -272,6 +444,19 @@ class MoneyFindings(unittest.TestCase):
         self._add(vin="H1", price_cents=2699000, cost_cents=2150000,
                   date_in_stock="2026-09-01")
         self.assertEqual(self._detectors(), set())
+
+    def test_a_negative_price_is_not_a_margin(self):
+        self.assertIsNone(inventory.margin_pct({"price_cents": -100, "cost_cents": 500}))
+
+    def test_a_unit_that_left_the_export_drops_out_of_aged_capital(self):
+        self._add(vin="OLD1", stock_no="SOLD1", cost_cents=1000000,
+                  date_in_stock="2026-01-01")
+        self._add(vin="OLD2", stock_no="KEEP2", cost_cents=2000000,
+                  date_in_stock="2026-01-01")
+        self.assertIn("aged_capital", self._detectors())
+        self.assertEqual(db.retire_vehicles_missing_from(
+            self.oid, [{"vin": "OLD2", "stock_no": "KEEP2"}]), 1)
+        self.assertNotIn("aged_capital", self._detectors())
 
 
 class CrossSystem(unittest.TestCase):
@@ -370,9 +555,75 @@ class VehicleMatching(unittest.TestCase):
     def test_unrelated_text_does_not_match(self):
         self.assertIsNone(self._m("Can I get a copy of my invoice?"))
 
+    def test_make_inside_another_word_is_not_a_match(self):
+        """'ford' is inside 'affordable'. That is not someone asking about a Ford."""
+        v = {"id": 2, "vin": "1FTEW1EP0LFA00001", "stock_no": "LFA1",
+             "year": 2018, "make": "Ford", "model": "Mustang", "status": "frontline"}
+        hit = crosssystem.match_vehicle(
+            "The affordable 2018 Mustang special ends Friday.", "",
+            {v["vin"]: v}, {v["stock_no"]: v}, [v])
+        self.assertIsNone(hit)
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_ram_inside_program_is_not_a_match(self):
+        v = {"id": 3, "vin": "1C6RR7LT5JS000003", "stock_no": "RAM1",
+             "year": 2018, "make": "Ram", "model": "1500", "status": "frontline"}
+        hit = crosssystem.match_vehicle(
+            "Please program the 2018 campaign, budget 1500.", "",
+            {v["vin"]: v}, {v["stock_no"]: v}, [v])
+        self.assertIsNone(hit)
+
+    def test_f150_matches_with_or_without_the_hyphen(self):
+        v = {"id": 4, "vin": "1FTEW1EP0LFA00001", "stock_no": "LFA00001",
+             "year": 2020, "make": "Ford", "model": "F-150", "status": "frontline"}
+        args = ({v["vin"]: v}, {v["stock_no"]: v}, [v])
+        self.assertIsNotNone(crosssystem.match_vehicle(
+            "Is the 2020 Ford F-150 still there?", "", *args))
+        self.assertIsNotNone(crosssystem.match_vehicle(
+            "Is the 2020 Ford F150 still there?", "", *args))
+
+    def test_hyphenated_stock_numbers_match(self):
+        v = {"id": 5, "vin": "WP1AA2A55JLB04974", "stock_no": "JLB-04974",
+             "year": 2018, "make": "Porsche", "model": "Macan", "status": "frontline"}
+        hit = crosssystem.match_vehicle(
+            "Asking about stock JLB-04974", "",
+            {v["vin"]: v}, {v["stock_no"]: v}, [v])
+        self.assertIsNotNone(hit)
+        self.assertIn("stock", hit[1])
+
+    def test_two_stock_numbers_is_not_a_guess(self):
+        a = dict(self.vehicles[0])
+        b = {"id": 6, "vin": "WDDLJ7DB1DA058400", "stock_no": "DA058400",
+             "year": 2013, "make": "Mercedes-Benz", "model": "CLS-Class",
+             "status": "frontline"}
+        hit = crosssystem.match_vehicle(
+            "Comparing stock JLB04974 and stock DA058400", "",
+            {a["vin"]: a, b["vin"]: b},
+            {a["stock_no"]: a, b["stock_no"]: b}, [a, b])
+        self.assertIsNone(hit)
+
+    def test_the_more_specific_model_wins(self):
+        base = dict(self.vehicles[0], model="Macan")
+        sport = dict(self.vehicles[0], id=7, model="Macan S", stock_no="MACANS",
+                     vin="WP1AA2A55JLB04975")
+        vehicles = [base, sport]
+        by_vin = {v["vin"]: v for v in vehicles}
+        by_stock = {v["stock_no"]: v for v in vehicles}
+        specific = crosssystem.match_vehicle(
+            "Is the 2018 Porsche Macan S still available?", "", by_vin, by_stock, vehicles)
+        self.assertEqual(specific[0]["id"], 7)
+        plain = crosssystem.match_vehicle(
+            "Is the 2018 Porsche Macan still there?", "", by_vin, by_stock, vehicles)
+        self.assertEqual(plain[0]["id"], 1)
+
+    def test_two_units_of_the_same_model_match_nothing(self):
+        a = dict(self.vehicles[0])
+        b = dict(self.vehicles[0], id=8, vin="WP1AA2A55JLB04976", stock_no="OTHER1")
+        vehicles = [a, b]
+        hit = crosssystem.match_vehicle(
+            "Is the 2018 Porsche Macan still there?", "",
+            {v["vin"]: v for v in vehicles},
+            {v["stock_no"]: v for v in vehicles}, vehicles)
+        self.assertIsNone(hit)
 
 
 class ScoreHonesty(unittest.TestCase):
@@ -410,3 +661,7 @@ class ScoreHonesty(unittest.TestCase):
         ranked = attention.rank(self.oid)
         self.assertEqual(attention.summarize(self.oid, ranked)["needs_owner"],
                          len(attention.today(self.oid, ranked)))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -423,6 +423,10 @@ def import_inventory(org_id: int, body: InventoryIn, user=Depends(current_user))
         _vid, is_new = db.upsert_vehicle(org_id, v)
         created += 1 if is_new else 0
         updated += 0 if is_new else 1
+    # Active Inventory is a snapshot of what is still for sale. Units that
+    # disappeared from an overlapping re-upload have left the lot; leaving them
+    # frontline keeps their cost inside "capital tied up" after they are gone.
+    retired = db.retire_vehicles_missing_from(org_id, rows)
     basis = dealercenter.describe(body.content or "", add_recon=add_recon)
     db.upsert_integration(org_id, "dealercenter", label=body.filename or "inventory export",
                           config={"last_file": body.filename,
@@ -436,6 +440,7 @@ def import_inventory(org_id: int, body: InventoryIn, user=Depends(current_user))
              f"{basis['cost_basis']['sentence']}")
     db.track("inventory_imported", org_id=org_id, user_id=user["id"], rows=len(rows))
     return {"imported": len(rows), "created": created, "updated": updated,
+            "retired": retired,
             "cost_basis": basis["cost_basis"], "coverage": basis["coverage"]}
 
 
@@ -747,8 +752,8 @@ def delete_data(org_id: int, user=Depends(current_user)):
     _need(ctx, "owner")
     tables = ["evidence", "finding_feedback", "findings", "commitments", "events",
               "messages", "conversation_keys", "conversations", "identities",
-              "entity_links", "merge_decisions", "entities", "scores", "scans",
-              "integrations"]
+              "entity_links", "merge_decisions", "entities", "vehicles", "scores",
+              "scans", "integrations"]
     with db._conn() as c:
         for t in tables:
             c.execute(f"DELETE FROM {t} WHERE org_id=?", (org_id,))

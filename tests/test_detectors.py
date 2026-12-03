@@ -98,6 +98,26 @@ class BusinessHours(unittest.TestCase):
         self.assertEqual(
             base.business_hours_between("2026-09-02T09:00:00", "2026-09-02T15:00:00"), 6.0)
 
+    def test_offset_timestamps_compare_as_utc(self):
+        """An aware timestamp used to raise TypeError against a naive one.
+
+        The rule that called business_hours then disappeared, because the
+        detector runner swallows exceptions and reports no finding.
+        """
+        self.assertEqual(
+            base.business_hours_between("2026-09-02T09:00:00+00:00",
+                                        "2026-09-02T15:00:00+00:00"), 6.0)
+        self.assertEqual(
+            base.business_hours_between("2026-09-02T09:00:00Z",
+                                        "2026-09-02T15:00:00+00:00"), 6.0)
+        self.assertEqual(
+            base.business_hours_between("2026-09-02T09:00:00",
+                                        "2026-09-02T15:00:00+00:00"), 6.0)
+
+    def test_negative_money_keeps_the_sign_in_front(self):
+        self.assertEqual(base.money(-1500000), "-$15,000")
+        self.assertEqual(base.money(1500000), "$15,000")
+
 
 class Signals(unittest.TestCase):
     def test_deal_value_requires_context(self):

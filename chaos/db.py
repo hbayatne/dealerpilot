@@ -1122,25 +1122,52 @@ def _row_to_vehicle(r):
     return d
 
 
+def _vehicle_identity(row):
+    return {"id": row["id"], "vin": row["vin"], "stock_no": row["stock_no"]}
+
+
 def upsert_vehicle(org_id, v):
     """Insert or refresh one vehicle, keyed on VIN within the org.
 
     Money is stored in cents as integers throughout. A DMS export gives dollars
     as text; converting once here means no rule downstream ever does float
     arithmetic on someone's gross.
+
+    A unit that arrived without a VIN and later shows up with one is the same
+    unit. Matching only on VIN inserted a second row and counted its cost twice.
+    A later file that simply omits the VIN must not blank the one we already have.
     """
     c = _conn()
     try:
         vin = (v.get("vin") or "").strip().upper() or None
+        stock = (v.get("stock_no") or "").strip() or None
         existing = None
         if vin:
-            existing = c.execute("SELECT id, first_seen_at FROM vehicles WHERE org_id=? AND vin=?",
-                                 (org_id, vin)).fetchone()
-        elif v.get("stock_no"):
-            existing = c.execute(
-                "SELECT id, first_seen_at FROM vehicles WHERE org_id=? AND stock_no=? AND vin IS NULL",
-                (org_id, v["stock_no"])).fetchone()
-        fields = (v.get("source", "dealercenter"), vin, v.get("stock_no"), v.get("year"),
+            row = c.execute("SELECT id, vin, stock_no FROM vehicles WHERE org_id=? AND vin=?",
+                            (org_id, vin)).fetchone()
+            existing = _vehicle_identity(row) if row else None
+        if existing is None and stock:
+            rows = [_vehicle_identity(r) for r in c.execute(
+                """SELECT id, vin, stock_no FROM vehicles
+                   WHERE org_id=? AND stock_no IS NOT NULL AND UPPER(stock_no)=UPPER(?)
+                   ORDER BY id""",
+                (org_id, stock)).fetchall()]
+            blank = [r for r in rows if not (r["vin"] or "").strip()]
+            if vin and blank:
+                existing = blank[0]
+            elif not vin and len(rows) == 1:
+                existing = rows[0]
+            elif not vin and len(blank) == 1:
+                existing = blank[0]
+        if existing:
+            # An empty identifier in this file means "not in the export", not
+            # "clear it". Wiping a VIN we already stored splits the unit in two
+            # on the next upload that has the VIN again.
+            if not vin:
+                vin = (existing["vin"] or "").strip().upper() or None
+            if not stock:
+                stock = existing["stock_no"]
+        fields = (v.get("source", "dealercenter"), vin, stock, v.get("year"),
                   v.get("make"), v.get("model"), v.get("trim"), v.get("mileage"),
                   v.get("price_cents"), v.get("cost_cents"), v.get("flooring_cents"),
                   v.get("status"), v.get("date_in_stock"), int(v.get("photo_count") or 0),
@@ -1149,8 +1176,8 @@ def upsert_vehicle(org_id, v):
             c.execute("""UPDATE vehicles SET source=?, vin=?, stock_no=?, year=?, make=?,
                            model=?, trim=?, mileage=?, price_cents=?, cost_cents=?,
                            flooring_cents=?, status=?, date_in_stock=?, photo_count=?,
-                           details=?, last_seen_at=? WHERE id=?""",
-                      fields + (now(), existing["id"]))
+                           details=?, last_seen_at=? WHERE id=? AND org_id=?""",
+                      fields + (now(), existing["id"], org_id))
             c.commit()
             return existing["id"], False
         vid = c.insert_id(
@@ -1161,6 +1188,56 @@ def upsert_vehicle(org_id, v):
             (org_id,) + fields + (now(), now(), now()))
         c.commit()
         return vid, True
+    finally:
+        c.close()
+
+
+def retire_vehicles_missing_from(org_id, present, source="dealercenter"):
+    """Mark this source's active units sold when a re-upload no longer lists them.
+
+    Active Inventory is a snapshot of what is still for sale. A car that left
+    the file has left the lot; leaving it frontline keeps its cost inside
+    "capital tied up".
+
+    Retirement runs only when the file overlaps the current lot. A disjoint
+    upload (the wrong store, a one-off list) must not wipe the inventory.
+    Returns how many units were marked sold.
+    """
+    seen_vins, seen_stocks = set(), set()
+    for v in present or []:
+        vin = (v.get("vin") or "").strip().upper()
+        stock = (v.get("stock_no") or "").strip().upper()
+        if vin:
+            seen_vins.add(vin)
+        if stock:
+            seen_stocks.add(stock)
+    if not seen_vins and not seen_stocks:
+        return 0
+    c = _conn()
+    try:
+        rows = c.execute(
+            """SELECT id, vin, stock_no FROM vehicles
+               WHERE org_id=? AND source=? AND COALESCE(status, '') != 'sold'""",
+            (org_id, source)).fetchall()
+        overlap = False
+        missing = []
+        for r in rows:
+            vin = (r["vin"] or "").strip().upper()
+            stock = (r["stock_no"] or "").strip().upper()
+            here = (vin and vin in seen_vins) or (stock and stock in seen_stocks)
+            if here:
+                overlap = True
+            else:
+                missing.append(r["id"])
+        if not overlap or not missing:
+            return 0
+        for vid in missing:
+            c.execute(
+                """UPDATE vehicles SET status='sold', last_seen_at=?
+                   WHERE id=? AND org_id=?""",
+                (now(), vid, org_id))
+        c.commit()
+        return len(missing)
     finally:
         c.close()
 

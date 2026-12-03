@@ -61,9 +61,13 @@ def _unit_ref(v):
 
 
 def margin_pct(v):
-    """Gross margin percent, or None when either side is missing."""
+    """Gross margin percent, or None when either side is missing.
+
+    A missing price and a price of zero are the same fact for margin: there is
+    nothing to divide by. A negative price is a bad export, not a margin.
+    """
     price, cost = v.get("price_cents"), v.get("cost_cents")
-    if not price or cost is None:
+    if price is None or price <= 0 or cost is None:
         return None
     return round(100.0 * (price - cost) / price, 1)
 
