@@ -39,13 +39,26 @@ def _key(*parts):
 
 
 def _days_in_stock(v, today):
+    """Calendar days on the lot, or None when the date is missing or still ahead.
+
+    A date tomorrow is not −1 days in stock — the unit has not arrived, and a
+    negative number would render as age on the lot. ``today`` may be a
+    datetime; subtracting that from a date raises, and the caller would treat
+    the unit as undated.
+    """
     d = v.get("date_in_stock")
-    if not d:
+    if not d or today is None:
         return None
+    if isinstance(today, datetime.datetime):
+        today = today.date()
     try:
-        return (today - datetime.date.fromisoformat(str(d)[:10])).days
+        stocked = datetime.date.fromisoformat(str(d)[:10])
+        days = (today - stocked).days
     except Exception:
         return None
+    if days < 0:
+        return None
+    return days
 
 
 def _label(v):

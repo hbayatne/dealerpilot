@@ -125,6 +125,36 @@ class Signals(unittest.TestCase):
         self.assertIsNone(signals.deal_value("Gas is $3.50 a gallon."))
         self.assertIsNone(signals.deal_value("The filter costs $45."))
 
+    def test_a_price_at_the_end_of_a_sentence_keeps_its_thousands(self):
+        """"$21,990." used to be read as $21, because the period looked like a decimal."""
+        self.assertEqual(signals.money_amounts("The price is $21,990.")[0]["cents"],
+                         2199000)
+        deal = signals.deal_value("The price is $21,990.")
+        self.assertEqual(deal["cents"], 2199000)
+        self.assertEqual(signals.deal_value("Our quote is $8,500.")["cents"], 850000)
+
+    def test_tax_and_a_doc_fee_do_not_replace_the_price(self):
+        self.assertEqual(
+            signals.deal_value("Our quote is $18,500 total including tax and title.")["cents"],
+            1850000)
+        self.assertEqual(
+            signals.deal_value("The out the door price is $22,400 plus tax.")["cents"],
+            2240000)
+        self.assertEqual(
+            signals.deal_value("Quote is $14,800 total. Shipping is $150.")["cents"],
+            1480000)
+        self.assertEqual(
+            signals.deal_value("Doc fee is $499 and the price is $21,990.")["cents"],
+            2199000)
+        self.assertEqual(
+            signals.deal_value("The permit fee is included in the $9,200 total.")["cents"],
+            920000)
+        self.assertEqual(
+            signals.deal_value("$150 per hour for labor. The quote is $18,000 total.")["cents"],
+            1800000)
+        self.assertIsNone(signals.deal_value("Sales tax is $1,240."))
+        self.assertIsNone(signals.deal_value("Detailing is $150 per hour."))
+
     def test_no_money_is_invented(self):
         self.assertIsNone(signals.deal_value("Can you come look at the roof?"))
 

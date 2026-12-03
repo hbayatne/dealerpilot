@@ -190,31 +190,41 @@ def _valid_date(year, month, day):
 
 
 def _date(v):
-    """'06/30/2026 00:00:00' or '2026-06-30' → ISO date.
+    """'06/30/2026 00:00:00', '2026-06-30', or '2026-06-30T00:00:00Z' → ISO date.
 
-    Impossible dates (February 31, month 13) are dropped. Storing them makes
-    the unit look undated later, so it quietly falls out of every age rule.
+    A clock time is still a date. XML feeds and API exports write
+    ``2026-06-30T00:00:00``; dropping that made the unit look undated, so it
+    quietly fell out of every age rule. Two-digit years are the other form
+    Excel emits — 00–69 are 2000–2069 and 70–99 are 1970–1999, which is the
+    reading that does not turn a 2026 stock date into 1926 and age the car by
+    a century. Impossible dates (February 31, month 13) are dropped rather
+    than stored.
     """
-    s = (v or "").strip().split()[0] if v else ""
+    s = (v or "").strip()
     if not s:
         return None
-    m = re.match(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})$", s)
-    if m:
-        mo, da, yr = m.groups()
-        return _valid_date(yr, mo, da)
-    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})$", s)
+    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$", s)
     if m:
         yr, mo, da = m.groups()
         return _valid_date(yr, mo, da)
-    return None
+    head = s.split()[0]
+    m = re.match(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4}|\d{2})$", head)
+    if not m:
+        return None
+    mo, da, yr = m.groups()
+    year = int(yr)
+    if len(yr) == 2:
+        year += 2000 if year < 70 else 1900
+    return _valid_date(year, mo, da)
 
 
 def _num(v):
     """First number in `v`, or None.
 
     Parentheses and a trailing minus are accounting negatives. So is a minus
-    sitting in front of a currency symbol (`-$1,200`) — reading that as a
-    positive cost invents margin on a unit that is underwater.
+    sitting in front of a currency symbol, with or without a space
+    (`-$1,200`, `- $1,200`) — reading that as a positive cost invents margin
+    on a unit that is underwater.
     """
     if v is None:
         return None
@@ -226,6 +236,9 @@ def _num(v):
         neg = True
         s = s[1:-1].strip()
     s = s.replace("\u2212", "-").replace("$", "").replace(",", "").strip()
+    # "- $1,200" becomes "- 1200" once the dollar sign is gone. Leaving the
+    # space drops the minus, and the cost flips from a loss to a profit.
+    s = re.sub(r"^-\s+", "-", s)
     if s.endswith("-") and not s.startswith("-"):
         neg = True
         s = s[:-1].strip()
@@ -621,6 +634,7 @@ def describe(text, sample=3, add_recon=None):
     priced = [v for v in vehicles if v.get("price_cents")]
     costed = [v for v in vehicles if v.get("cost_cents") is not None]
     dated = [v for v in vehicles if v.get("date_in_stock")]
+    date_col = None if is_xml else _match_header(columns, ("DateInStock", "StockDate"))
     if not basis["cost_column"] and not costed:
         cost_warning = ("No cost column found — we cannot show margin or capital tied up. "
                         f"Looked for: {', '.join(_COST_COLS)}.")
@@ -629,6 +643,14 @@ def describe(text, sample=3, add_recon=None):
                         "so cost is unknown.")
     else:
         cost_warning = None
+    if dated:
+        date_warning = None
+    elif date_col:
+        date_warning = (f"{date_col} is present but no date in it could be read, "
+                        "so we cannot age the inventory.")
+    else:
+        date_warning = ("No date-in-stock column found — we cannot age the inventory. "
+                        "Looked for: DateInStock, StockDate.")
     return {
         "ok": True,
         "format": "xml" if is_xml else "csv",
@@ -645,10 +667,6 @@ def describe(text, sample=3, add_recon=None):
         },
         # Said plainly, because these two gaps are the difference between a
         # financial picture and a list of cars.
-        "warnings": [w for w in [
-            cost_warning,
-            ("No date-in-stock column found — we cannot age the inventory. "
-             "Looked for: DateInStock, StockDate." if not dated else None),
-        ] if w],
+        "warnings": [w for w in [cost_warning, date_warning] if w],
         "sample": vehicles[:sample],
     }

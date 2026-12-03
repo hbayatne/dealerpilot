@@ -15,8 +15,10 @@ the fastest way to lose a business owner's trust permanently.
 import re
 
 # ---------------------------------------------------------------- money
+# A sentence period is not a decimal point. `(?![\d.])` treated the "." in
+# "$21,990." as "this match is unfinished" and the engine kept "$21".
 _MONEY_RE = re.compile(
-    r"(?<![\w.])\$\s?(\d{1,3}(?:,\d{3})+(?:\.\d{2})?|\d+(?:\.\d{2})?)(?![\d.])"
+    r"(?<![\w.])\$\s?(\d{1,3}(?:,\d{3})+(?:\.\d{2})?|\d+(?:\.\d{2})?)(?!\d|\.\d)"
     r"|(?<![\w$.])(\d{1,3}(?:,\d{3})+(?:\.\d{2})?)\s?(?:dollars|usd)\b", re.I)
 
 _MONEY_CONTEXT = re.compile(
@@ -25,10 +27,24 @@ _MONEY_CONTEXT = re.compile(
     r"budget|out the door|otd|financing|finance|monthly|per month|refund|"
     r"credit|owe|owed|due|outstanding|past due|contract|agreement)\b", re.I)
 
-# Contexts where a dollar figure is explicitly NOT the deal value.
-_MONEY_EXCLUDE = re.compile(
-    r"\b(per gallon|per hour|hourly|tip|shipping|tax|fee only|late fee|"
-    r"gift card|coupon|discount of|save \$|off your)\b", re.I)
+# The amount itself is tax, shipping, a rate, or a coupon — not the deal.
+# Judged on the words touching the figure. A wide excerpt made "plus tax"
+# veto a real price, and made a $499 doc fee inherit the word "price" from
+# the car in the same sentence.
+_INCIDENTAL_BEFORE = re.compile(
+    r"(?<!before )(?<!plus )(?<!including )(?<!include )(?<!with )"
+    r"\b(?:sales tax|tax|shipping|postage|doc(?:umentation)? fee|dealer fee|"
+    r"late fee|title fee|tag fee|registration(?: fee)?|gift card|coupon|"
+    r"discount of|per gallon|per hour|save|off your)\s*(?:of|is|was|:)?\s*$",
+    re.I)
+_INCIDENTAL_AFTER = re.compile(
+    r"^\s*(?:a|per)\s+(?:gallon|hour)\b"
+    r"|^\s*hourly\b"
+    r"|^\s*(?:sales\s+)?tax\b"
+    r"|^\s*(?:in\s+)?(?:shipping|postage)\b"
+    r"|^\s*(?:late fee|fee only|doc fee|dealer fee)\b"
+    r"|^\s*tip\b",
+    re.I)
 
 
 def money_amounts(text):
@@ -45,7 +61,8 @@ def money_amounts(text):
         if cents <= 0:
             continue
         out.append({"cents": cents, "text": m.group(0).strip(),
-                    "context": _around(text, m.start(), m.end())})
+                    "context": _around(text, m.start(), m.end()),
+                    "start": m.start(), "end": m.end()})
     out.sort(key=lambda d: -d["cents"])
     return out
 
@@ -75,6 +92,13 @@ def _around(text, start, end, pad=70):
     return excerpt
 
 
+def _amount_is_incidental(text, start, end):
+    """True when the figure next to `start`/`end` is tax, a fee, or a rate."""
+    before = text[max(0, start - 40):start]
+    after = text[end:end + 18]
+    return bool(_INCIDENTAL_BEFORE.search(before) or _INCIDENTAL_AFTER.search(after))
+
+
 def deal_value(text):
     """The amount in `text` that plausibly represents a deal, or None.
 
@@ -82,12 +106,14 @@ def deal_value(text):
     out incidental figures. Returns None rather than guessing — a finding that
     says VALUE UNKNOWN is honest; one that says $3.50 is embarrassing.
     """
+    if not text:
+        return None
     for amt in money_amounts(text):
-        ctx = amt["context"]
-        if _MONEY_EXCLUDE.search(ctx):
+        if _amount_is_incidental(text, amt["start"], amt["end"]):
             continue
         if amt["cents"] < 10000:            # under $100: almost never the deal
             continue
+        ctx = amt["context"]
         if _MONEY_CONTEXT.search(ctx):
             return {"cents": amt["cents"], "text": amt["text"], "context": ctx,
                     "basis": "amount stated in the conversation"}
